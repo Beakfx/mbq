@@ -152,12 +152,11 @@ class ImageCanvas(QGraphicsView):
         self._zoom_anchor_scene = None
         self._overlay_label: QLabel | None = None
         self._wedge_corner: str = "bottom_left"
+        self._text_scale: float = 1.0   # set by the viewer's Text Size control
 
         self._hint_label = QLabel("Drop an image here  ·  Ctrl+O", self.viewport())
         self._hint_label.setAlignment(Qt.AlignCenter)
-        self._hint_label.setStyleSheet(
-            "color: #555; font: 16px 'Courier New'; background: transparent;"
-        )
+        self._style_hint_label()
         self._hint_label.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._hint_label.setGeometry(0, 0,
             self.viewport().width(), self.viewport().height())
@@ -319,10 +318,18 @@ class ImageCanvas(QGraphicsView):
         self._lod_active = False
         self._lod_timer.stop()
 
-        if self.zoom_locked:
-            saved_transform = self.transform()
-            saved_h = self.horizontalScrollBar().value()
-            saved_v = self.verticalScrollBar().value()
+        # Zoom lock pins where the image sits on screen, not the raw zoom % and
+        # scroll values. Those are in scene pixels, so a 1k image after its 2k
+        # upscale landed at the wrong spot. Record the old image's on-screen
+        # left/top and width; the new image is matched to that framing.
+        # Same-size images get the same zoom and offset as before.
+        locked_frame = None
+        if self.zoom_locked and self.image_item is not None:
+            old = self.image_item.sceneBoundingRect()   # native size, LOD-safe
+            if old.width() > 0:
+                s = self.transform().m11()
+                tl = self.mapFromScene(old.topLeft())
+                locked_frame = (tl.x(), tl.y(), old.width() * s)
 
         if self._hint_label:
             self._hint_label.hide()
@@ -334,10 +341,23 @@ class ImageCanvas(QGraphicsView):
         pad = max(rect.width(), rect.height()) * 2
         self.scene.setSceneRect(rect.adjusted(-pad, -pad, pad, pad))
 
-        if self.zoom_locked:
-            self.setTransform(saved_transform)
-            self.horizontalScrollBar().setValue(saved_h)
-            self.verticalScrollBar().setValue(saved_v)
+        if locked_frame is not None:
+            vp_left, vp_top, vp_width = locked_frame
+            new_scale = vp_width / rect.width()
+            self.resetTransform()
+            self.scale(new_scale, new_scale)
+            # Put the scene point that belongs at the viewport centre there
+            c = self.viewport().rect().center()
+            self.centerOn(rect.left() + (c.x() - vp_left) / new_scale,
+                          rect.top() + (c.y() - vp_top) / new_scale)
+            # centerOn() rounds, creeping ~1px per image; snap to the exact pixel
+            tl = self.mapFromScene(rect.topLeft())
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() + tl.x() - vp_left)
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() + tl.y() - vp_top)
+        elif self.zoom_locked:
+            # Locked with nothing shown before: open at 100%, centred
+            self.resetTransform()
+            self.centerOn(rect.center())
         elif self.fit_locked:
             self.fit_zoom()
         else:
@@ -378,15 +398,36 @@ class ImageCanvas(QGraphicsView):
         self.centerOn(r.center())
         self._schedule_lod_check()
 
+    def _spx(self, n: float) -> int:
+        return max(1, round(n * self._text_scale))
+
+    def _style_hint_label(self):
+        self._hint_label.setStyleSheet(
+            f"color: #555; font: {self._spx(16)}px 'Courier New'; background: transparent;"
+        )
+
+    def _style_overlay_label(self):
+        self._overlay_label.setStyleSheet(
+            "color: white; background-color: rgba(0,0,0,160);"
+            f" padding: {self._spx(4)}px {self._spx(10)}px; border-radius: 3px;"
+            f" font: bold {self._spx(14)}px 'Courier New';"
+        )
+
+    def set_text_scale(self, scale: float):
+        """Scale the canvas overlay text (drop hint, wedge value) with the UI."""
+        self._text_scale = scale
+        self._style_hint_label()
+        if self._overlay_label is not None:
+            self._style_overlay_label()
+            self._overlay_label.adjustSize()
+            self._reposition_overlay()
+
     def set_wedge_overlay(self, text: str | None, corner: str = "bottom_left"):
         self._wedge_corner = corner
         if self._overlay_label is None:
             lbl = QLabel(self.viewport())
-            lbl.setStyleSheet(
-                "color: white; background-color: rgba(0,0,0,160);"
-                " padding: 4px 10px; border-radius: 3px;"
-                " font: bold 14px 'Courier New';"
-            )
+            self._overlay_label = lbl
+            self._style_overlay_label()
             lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
             lbl.hide()
             self._overlay_label = lbl

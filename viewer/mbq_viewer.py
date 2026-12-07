@@ -9,10 +9,10 @@ import sys
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QGroupBox,
     QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QTextEdit, QMessageBox, QFileDialog, QScrollArea, QLineEdit,
+    QTextEdit, QMessageBox, QFileDialog, QScrollArea, QLineEdit, QToolTip,
 )
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QPixmap, QPainter, QDrag, QColor, QIcon, QShortcut, QPalette, QKeySequence
-from PySide6.QtCore import Qt, QTimer, QEvent, QUrl, QMimeData, qInstallMessageHandler
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QPixmap, QPainter, QDrag, QColor, QIcon, QShortcut, QPalette, QKeySequence, QFont, QFontMetrics, QCursor, QGuiApplication
+from PySide6.QtCore import Qt, QTimer, QEvent, QUrl, QMimeData, QObject, QSettings, Signal, qInstallMessageHandler
 from mbq_functions import ImageCanvas, ImageFolder, WorkflowCache
 from mbq_parser import get_png_metadata
 
@@ -25,6 +25,39 @@ C_NODE_HEADER = "#7ec8e3"   # node class name — muted cyan
 C_NODE_TITLE  = "#888888"   # (title) suffix — mid grey
 C_PARAM_KEY   = "#c8b86e"   # param key      — low yellow
 C_PARAM_VALUE = "#dddddd"   # param value    — near-white
+
+# --- layout ---
+_MAIN_MARGINS = (18, 2, 10, 6)  # outer margins (l, t, r, b); left/right leave some dead edge to grab the window by
+_MAIN_SPACING = 6
+
+
+def _center_group_style(title_margin: int = 10) -> str:
+    # The title sits in the top margin, so the margin grows with the text size
+    return f"""
+    QGroupBox {{
+        border: 2px solid #333333;
+        border-radius: 4px;
+        margin-top: {title_margin}px;
+    }}
+    QGroupBox::title {{
+        subcontrol-origin: margin;
+        subcontrol-position: top left;
+        left: 10px;
+        padding: 0 5px 0 5px;
+        background: palette(window);
+    }}
+"""
+
+# --- text size (View > Text Size, Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel) ---
+_TEXT_SCALE_MIN  = 0.8
+_TEXT_SCALE_MAX  = 2.0
+_TEXT_SCALE_STEP = 0.1
+
+
+def _settings() -> QSettings:
+    """User preferences, as a loose ini file (no registry, no org subfolder):
+    ~/.config/MBQViewer.ini on Linux/macOS, %APPDATA%\\MBQViewer.ini on Windows."""
+    return QSettings(QSettings.IniFormat, QSettings.UserScope, "MBQViewer")
 
 
 _MBQ_KEY_LABELS = {"filter": "wedge list"}  # display-only rename, distinct from ComfyUI's own "filter" widgets
@@ -111,10 +144,12 @@ def _make_folder_pixmap(name: str, size: int) -> QPixmap:
 class StatusBulb(QLabel):
     _COLORS = {"on": "#44cc44", "warn": "#c8823a", "off": "#2a2a2a"}
 
-    def __init__(self, tooltip_name, parent=None, on_color=None):
+    def __init__(self, tooltip_name, parent=None, on_color=None, hint=""):
         super().__init__(parent)
         self._name = tooltip_name
         self._on_color = on_color
+        self._hint = hint          # e.g. " (click or press Z)" on clickable bulbs
+        self._diameter = 14
         self.setFixedSize(14, 14)
         self._state = "off"
         self._apply()
@@ -124,10 +159,101 @@ class StatusBulb(QLabel):
             self._state = state
             self._apply()
 
+    def set_diameter(self, d: int):
+        self._diameter = d
+        self.setFixedSize(d, d)
+        self._apply()
+
     def _apply(self):
         c = self._on_color if (self._state == "on" and self._on_color) else self._COLORS[self._state]
-        self.setStyleSheet(f"background:{c}; border-radius:7px; border:1px solid #555;")
-        self.setToolTip(f"{self._name}: {'ON' if self._state != 'off' else 'OFF'}")
+        self.setStyleSheet(
+            f"background:{c}; border-radius:{self._diameter // 2}px; border:1px solid #555;"
+        )
+        self.setToolTip(f"{self._name}: {'ON' if self._state != 'off' else 'OFF'}{self._hint}")
+
+
+class BulbControl(QFrame):
+    """A status bulb plus its caption.
+
+    Clickable ones are toggle buttons: pill outline, hover highlight, pointing-hand
+    cursor, and `clicked` on a left click. Info-only ones (Wedge, UnComfy) are bare
+    dimmer text with no outline, so they don't read as buttons.
+    """
+    clicked = Signal()
+
+    def __init__(self, bulb: StatusBulb, text: str, clickable: bool, parent=None):
+        super().__init__(parent)
+        self.bulb = bulb
+        self.clickable = clickable
+        self.setObjectName("bulbctl")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(5, 1, 6, 1)
+        lay.setSpacing(4)
+        self.label = QLabel(text)
+        lay.addWidget(bulb)
+        lay.addWidget(self.label)
+        if clickable:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setAttribute(Qt.WA_Hover, True)
+            self.setStyleSheet(
+                "#bulbctl { border: 1px solid #444; border-radius: 4px; background: #262626; }"
+                "#bulbctl:hover { border-color: #777; background: #353535; }"
+            )
+        else:
+            # transparent border keeps the same footprint as the clickable pills
+            self.setStyleSheet("#bulbctl { border: 1px solid transparent; }")
+        self.set_text_px(10)
+
+    def set_text_px(self, px: int):
+        color = "#b4b4b4" if self.clickable else "#707070"
+        self.label.setStyleSheet(f"color: {color}; font-size: {px}px;")
+
+    def event(self, e):
+        # Hovering the caption shows the bulb's live ON/OFF tooltip
+        if e.type() == QEvent.ToolTip:
+            QToolTip.showText(e.globalPos(), self.bulb.toolTip(), self)
+            return True
+        return super().event(e)
+
+    def mousePressEvent(self, e):
+        if self.clickable and e.button() == Qt.LeftButton:
+            e.accept()
+        else:
+            super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if (self.clickable and e.button() == Qt.LeftButton
+                and self.rect().contains(e.position().toPoint())):
+            self.clicked.emit()
+            e.accept()
+        else:
+            super().mouseReleaseEvent(e)
+
+
+class _CtrlWheelFilter(QObject):
+    """App-wide filter: Ctrl+wheel anywhere in `window` changes the text size.
+
+    Runs before the canvas sees the event, so plain wheel stays image zoom and
+    Ctrl+wheel never zooms the image. Accumulates angleDelta so touchpads that
+    send small deltas still step once per notch-equivalent (120).
+    """
+    def __init__(self, window, on_step):
+        super().__init__(window)
+        self._window = window
+        self._on_step = on_step
+        self._acc = 0
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Wheel
+                and event.modifiers() & Qt.ControlModifier
+                and isinstance(obj, QWidget) and obj.window() is self._window):
+            self._acc += event.angleDelta().y()
+            while abs(self._acc) >= 120:
+                step = 1 if self._acc > 0 else -1
+                self._acc -= 120 * step
+                self._on_step(step)
+            return True
+        return False
 
 
 class MBQViewerApp(QMainWindow):
@@ -136,7 +262,6 @@ class MBQViewerApp(QMainWindow):
         self.setWindowTitle(f"MBQ Viewer v{__version__}")
         self.workflow_cache = WorkflowCache(max_size=50)
 
-        self.resize(1400, 900)
 
         self.folder_model = None
         self.image_cache = {}
@@ -153,39 +278,21 @@ class MBQViewerApp(QMainWindow):
         self.setCentralWidget(central)
 
         # ---- Master Grid Layout ----
+        # col 0 = image area, col 1 = fold-arrow strip, col 2 = workflow panel
         self.main_layout = QGridLayout(central)
-        self.main_layout.setContentsMargins(10, 20, 10, 20)
-        self.main_layout.setSpacing(10)
+        self.main_layout.setContentsMargins(*_MAIN_MARGINS)
+        self.main_layout.setSpacing(_MAIN_SPACING)
 
-        self.main_layout.setColumnStretch(0, 0)
-        self.main_layout.setColumnStretch(1, 3)
+        self.main_layout.setColumnStretch(0, 3)
+        self.main_layout.setColumnStretch(1, 0)
         self.main_layout.setColumnStretch(2, 1)
         self.main_layout.setRowStretch(0, 1)
 
-        # --- Left Spacer ---
-        self.left_spacer = QFrame()
-        self.left_spacer.setFixedWidth(40)
-        self.left_spacer.setStyleSheet("background: transparent;")
-        self.main_layout.addWidget(self.left_spacer, 0, 0)
-
         # --- Center Image Area ---
         self.center_group = QGroupBox("Image")
-        self.center_group.setStyleSheet("""
-            QGroupBox {
-                border: 2px solid #333333;
-                border-radius: 4px;
-                margin-top: 10px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 10px;
-                padding: 0 5px 0 5px;
-                background: palette(window);
-            }
-        """)
+        self.center_group.setStyleSheet(_center_group_style())
 
-        self.main_layout.addWidget(self.center_group, 0, 1)
+        self.main_layout.addWidget(self.center_group, 0, 0)
         self.center_layout = center_layout = QGridLayout(self.center_group)
         center_layout.setRowStretch(0, 5)
         center_layout.setRowStretch(1, 1)
@@ -195,7 +302,7 @@ class MBQViewerApp(QMainWindow):
         # ---- Image Canvas ----
         self.image_view = ImageCanvas()
         self.image_view.fileDropped.connect(self.load_image_from_path)
-        self.image_view.setMinimumSize(800, 600)
+        self.image_view.setMinimumSize(480, 360)
         center_layout.addWidget(self.image_view, 0, 0)
 
         # ---- Filmstrip Frame ----
@@ -233,13 +340,7 @@ class MBQViewerApp(QMainWindow):
         _path_row_layout.setContentsMargins(0, 0, 0, 0)
         _path_row_layout.setSpacing(0)
         self.count_label = QLabel("")
-        self.count_label.setStyleSheet(
-            "color: #888; font-size: 11px; font-family: 'Courier New'; padding: 1px 4px;"
-        )
         self.path_label = QLabel("")
-        self.path_label.setStyleSheet(
-            "color: #AAA; font-size: 11px; font-family: 'Courier New'; padding: 1px 4px;"
-        )
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         _path_row_layout.addWidget(self.count_label)
         _path_row_layout.addWidget(self.path_label, 1)
@@ -271,30 +372,29 @@ class MBQViewerApp(QMainWindow):
         btn_layout.addWidget(self.del_btn)
 
         # ---- Status Bulbs ----
+        # Zoom / Fit / Scroll are clickable toggles (wired to their QActions below);
+        # Wedge and UnComfy are info-only.
         btn_layout.addStretch()
 
-        bulb_style = "color: #8d8d8d; font-size: 10px;"
-
-        def _bulb_group(bulb, text):
-            grp = QHBoxLayout()
-            grp.setSpacing(4)
-            lbl = QLabel(text)
-            lbl.setStyleSheet(bulb_style)
-            grp.addWidget(bulb)
-            grp.addWidget(lbl)
-            return grp
-
         self.bulb_wedge   = StatusBulb("Wedge node", on_color="#4499dd")
-        self.bulb_zoom    = StatusBulb("Zoom Lock")
-        self.bulb_fit     = StatusBulb("Fit Lock", on_color="#44ccaa")
-        self.bulb_scroll  = StatusBulb("Scroll Freeze")
+        self.bulb_zoom    = StatusBulb("Zoom Lock", hint="  (click or press Z)")
+        self.bulb_fit     = StatusBulb("Fit Lock", on_color="#44ccaa", hint="  (click or press F)")
+        self.bulb_scroll  = StatusBulb("Scroll Freeze", hint="  (click or press S)")
         self.bulb_uncomfy = StatusBulb("UnComfy")
 
-        btn_layout.addLayout(_bulb_group(self.bulb_wedge,   "Wedge"))
-        btn_layout.addLayout(_bulb_group(self.bulb_zoom,    "Zoom (Z)"))
-        btn_layout.addLayout(_bulb_group(self.bulb_fit,     "Fit (F)"))
-        btn_layout.addLayout(_bulb_group(self.bulb_scroll,  "Scroll (S)"))
-        btn_layout.addLayout(_bulb_group(self.bulb_uncomfy, "UnComfy"))
+        self._bulb_controls = [
+            BulbControl(self.bulb_wedge,   "Wedge",      clickable=False),
+            BulbControl(self.bulb_zoom,    "Zoom (Z)",   clickable=True),
+            BulbControl(self.bulb_fit,     "Fit (F)",    clickable=True),
+            BulbControl(self.bulb_scroll,  "Scroll (S)", clickable=True),
+            BulbControl(self.bulb_uncomfy, "UnComfy",    clickable=False),
+        ]
+        bulb_row = QHBoxLayout()
+        bulb_row.setSpacing(4)
+        for ctl in self._bulb_controls:
+            bulb_row.addWidget(ctl)
+        btn_layout.addLayout(bulb_row)
+        _, self._zoom_ctl, self._fit_ctl, self._scroll_ctl, _ = self._bulb_controls
 
         center_layout.addWidget(self.button_frame, 3, 0)
 
@@ -307,17 +407,13 @@ class MBQViewerApp(QMainWindow):
         metadata_vbox.setSpacing(4)
         self.right_metadata.setLayout(metadata_vbox)
 
-        label_style = "color: #888; font-size: 11px;"
-
-        def style_label(lbl):
-            lbl.setStyleSheet(label_style)
-            return lbl
-
-        self.file_name_label = style_label(QLabel("File:"))
-        self.file_dim_label  = style_label(QLabel("Dimensions:"))
-        self.file_size_label = style_label(QLabel("Size:"))
-        self.file_mod_label  = style_label(QLabel("Modified:"))
-        self.file_zoom_label = style_label(QLabel("Zoom:"))
+        self.file_name_label = QLabel("File:")
+        self.file_dim_label  = QLabel("Dimensions:")
+        self.file_size_label = QLabel("Size:")
+        self.file_mod_label  = QLabel("Modified:")
+        self.file_zoom_label = QLabel("Zoom:")
+        self._file_labels = [self.file_name_label, self.file_dim_label, self.file_size_label,
+                             self.file_mod_label, self.file_zoom_label]
 
         _sel = Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
         self.file_name_value = QLabel("—")
@@ -353,31 +449,22 @@ class MBQViewerApp(QMainWindow):
 
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
-        search_lbl = QLabel("⌕")
-        search_lbl.setStyleSheet("color: #888; font-size: 14px;")
+        self._search_lbl = search_lbl = QLabel("⌕")
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search workflow…")
-        self.search_input.setStyleSheet(
-            "QLineEdit { background: #1a1a1a; color: #ddd; border: 1px solid #444;"
-            " border-radius: 3px; padding: 2px 6px; font-size: 9pt; }"
-            "QLineEdit:focus { border-color: #666; }"
-        )
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._search_workflow)
         search_row.addWidget(search_lbl)
         search_row.addWidget(self.search_input)
         metadata_vbox.addLayout(search_row)
 
-        mono_style = "font-family: 'Courier New', 'Consolas', monospace; font-size: 9pt;"
         self.primary_display = QTextEdit()
         self.primary_display.setReadOnly(True)
         self.primary_display.setLineWrapMode(QTextEdit.WidgetWidth)
-        self.primary_display.setStyleSheet(mono_style)
         metadata_vbox.addWidget(self.primary_display, stretch=1)
 
         self.tier3_btn = QLabel()
         self.tier3_btn.setTextFormat(Qt.RichText)
-        self.tier3_btn.setStyleSheet("padding: 2px 6px; font-size: 12px;")
         self.tier3_btn.setCursor(Qt.PointingHandCursor)
         self.tier3_btn.setVisible(False)
         self.tier3_btn.mousePressEvent = lambda _: self.toggle_tier3()
@@ -386,8 +473,6 @@ class MBQViewerApp(QMainWindow):
         self.tier3_display = QTextEdit()
         self.tier3_display.setReadOnly(True)
         self.tier3_display.setLineWrapMode(QTextEdit.WidgetWidth)
-        self.tier3_display.setStyleSheet(mono_style)
-        self.tier3_display.setMaximumHeight(160)
         self.tier3_display.setVisible(False)
         metadata_vbox.addWidget(self.tier3_display)
 
@@ -403,6 +488,14 @@ class MBQViewerApp(QMainWindow):
 
         self.main_layout.addWidget(self.right_metadata, 0, 2)
 
+        # --- Fold arrow: sits between canvas and panel, stays put when folded ---
+        self.fold_btn = QPushButton()
+        self.fold_btn.setObjectName("foldbtn")
+        self.fold_btn.setCursor(Qt.PointingHandCursor)
+        self.fold_btn.setFocusPolicy(Qt.NoFocus)
+        self.fold_btn.clicked.connect(lambda: self._fold_action.toggle())
+        self.main_layout.addWidget(self.fold_btn, 0, 1, Qt.AlignVCenter)
+
         # ---- Menu Bar ----
         menu_bar = self.menuBar()
 
@@ -413,7 +506,7 @@ class MBQViewerApp(QMainWindow):
         file_menu.addAction("Open Path", self.open_folder)
         file_menu.addSeparator()
         exit_action = QAction("Exit", self, shortcut="Ctrl+Q")
-        exit_action.triggered.connect(QApplication.instance().quit)
+        exit_action.triggered.connect(self.close)   # via close, so closeEvent saves the window
         file_menu.addAction(exit_action)
 
         edit_menu = menu_bar.addMenu("Edit")
@@ -447,6 +540,16 @@ class MBQViewerApp(QMainWindow):
         self._fullscreen_action = QAction("Full Screen", self, checkable=True, shortcut="F11")
         self._fullscreen_action.toggled.connect(self._on_fullscreen_toggled)
         view_menu.addAction(self._fullscreen_action)
+        self._fold_action = QAction("Fold Workflow Panel\tM", self, checkable=True)
+        self._fold_action.toggled.connect(self._on_fold_toggled)
+        view_menu.addAction(self._fold_action)
+        view_menu.addSeparator()
+        # Shortcut text only ("\t…"); the keys are window-level QShortcuts below,
+        # so they keep working in fullscreen when the menu bar is hidden.
+        self._text_size_menu = view_menu.addMenu("Text Size")
+        self._text_size_menu.addAction("Larger\tCtrl+=", lambda: self._change_text_scale(+1))
+        self._text_size_menu.addAction("Smaller\tCtrl+-", lambda: self._change_text_scale(-1))
+        self._text_size_menu.addAction("Reset\tCtrl+0", lambda: self._set_text_scale(1.0))
         view_menu.addSeparator()
         overlay_menu = view_menu.addMenu("Wedge Overlay")
         overlay_group = QActionGroup(self)
@@ -491,8 +594,31 @@ class MBQViewerApp(QMainWindow):
         QShortcut(QKeySequence("F"), self).activated.connect(self._fit_lock_action.toggle)
         QShortcut(QKeySequence("R"), self).activated.connect(self._reset_zoom)
         QShortcut(QKeySequence("S"), self).activated.connect(self._freeze_scroll_action.toggle)
+        QShortcut(QKeySequence("M"), self).activated.connect(self._fold_action.toggle)
+
+        # Text size: Ctrl+= and Ctrl++ (keypad / shifted =) both enlarge
+        for seq in ("Ctrl+=", "Ctrl++"):
+            QShortcut(QKeySequence(seq), self).activated.connect(lambda: self._change_text_scale(+1))
+        QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(lambda: self._change_text_scale(-1))
+        QShortcut(QKeySequence("Ctrl+0"), self).activated.connect(lambda: self._set_text_scale(1.0))
+        self._ctrl_wheel = _CtrlWheelFilter(self, self._change_text_scale)
+        QApplication.instance().installEventFilter(self._ctrl_wheel)
+
+        # Clickable bulbs drive the same actions as the menu / keys
+        self._zoom_ctl.clicked.connect(self._lock_zoom_action.toggle)
+        self._fit_ctl.clicked.connect(self._fit_lock_action.toggle)
+        self._scroll_ctl.clicked.connect(self._freeze_scroll_action.toggle)
 
         self.filmstrip_scroll.setFocusPolicy(Qt.NoFocus)
+
+        # ---- Saved preferences (MBQViewer.ini) ----
+        self._base_font = QFont(QApplication.font())
+        prefs = _settings()
+        self._text_scale = 1.0
+        self._set_text_scale(prefs.value("ui/text_scale", 1.0, type=float), save=False)
+        self._fold_action.setChecked(prefs.value("ui/workflow_panel_folded", False, type=bool))
+        self._update_fold_button()
+        self._restore_window_geometry(prefs)
 
         zoom_timer = QTimer(self)
         zoom_timer.timeout.connect(self._update_zoom_readout)
@@ -637,15 +763,14 @@ class MBQViewerApp(QMainWindow):
             self.load_folder_from_path(str(parent))
 
     def _on_fullscreen_toggled(self, checked):
-        chrome = [self.left_spacer, self.right_metadata, self.filmstrip_frame,
-                  self.button_frame, self._path_row]
+        chrome = [self.fold_btn, self.filmstrip_frame, self.button_frame, self._path_row]
         for w in chrome:
             w.setVisible(not checked)
         self.menuBar().setVisible(not checked)
         # Hidden widgets still reserve their grid stretch share, leaving the
         # canvas short of the window — zero those rows/columns out in fullscreen.
-        self.main_layout.setColumnStretch(2, 0 if checked else 1)
         self.center_layout.setRowStretch(1, 0 if checked else 1)
+        self._apply_panel_visibility()
         # In fullscreen: strip the QGroupBox border/title and outer layout margins
         # so the canvas truly fills edge-to-edge.
         if checked:
@@ -662,25 +787,12 @@ class MBQViewerApp(QMainWindow):
             )
             self.showFullScreen()
         else:
-            self.main_layout.setContentsMargins(10, 20, 10, 20)
-            self.main_layout.setSpacing(10)
+            self.main_layout.setContentsMargins(*_MAIN_MARGINS)
+            self.main_layout.setSpacing(_MAIN_SPACING)
             if hasattr(self, "_cl_margins"):
                 self.center_layout.setContentsMargins(*self._cl_margins)
                 self.center_layout.setSpacing(self._cl_spacing)
-            self.center_group.setStyleSheet("""
-                QGroupBox {
-                    border: 2px solid #333333;
-                    border-radius: 4px;
-                    margin-top: 10px;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    subcontrol-position: top left;
-                    left: 10px;
-                    padding: 0 5px 0 5px;
-                    background: palette(window);
-                }
-            """)
+            self.center_group.setStyleSheet(_center_group_style(self._title_margin))
             self.showNormal()
         # showFullScreen()/showNormal() can leave the window without OS keyboard
         # focus on Windows, which makes shortcuts appear "broken" until clicked.
@@ -690,6 +802,99 @@ class MBQViewerApp(QMainWindow):
     def _exit_fullscreen(self):
         if self._fullscreen_action.isChecked():
             self._fullscreen_action.setChecked(False)
+
+    # ---- Fold workflow panel ----
+
+    def _apply_panel_visibility(self):
+        """Workflow panel shows only when neither folded nor fullscreen. A hidden
+        widget still keeps its column stretch, so zero that too."""
+        show = not (self._fold_action.isChecked() or self._fullscreen_action.isChecked())
+        self.right_metadata.setVisible(show)
+        self.main_layout.setColumnStretch(2, 1 if show else 0)
+
+    def _on_fold_toggled(self, folded: bool):
+        self._apply_panel_visibility()
+        self._update_fold_button()
+        _settings().setValue("ui/workflow_panel_folded", folded)
+
+    def _update_fold_button(self):
+        folded = self._fold_action.isChecked()
+        # Arrow points the way the panel will move
+        self.fold_btn.setText("◂" if folded else "▸")
+        self.fold_btn.setToolTip(("Show" if folded else "Fold away") + " the workflow panel  (M)")
+
+    # ---- Text size ----
+
+    def _px(self, n: float) -> int:
+        return max(1, round(n * self._text_scale))
+
+    def _change_text_scale(self, steps: int):
+        self._set_text_scale(self._text_scale + steps * _TEXT_SCALE_STEP)
+
+    def _set_text_scale(self, scale: float, save: bool = True):
+        scale = round(min(_TEXT_SCALE_MAX, max(_TEXT_SCALE_MIN, scale)), 2)
+        if save and scale == self._text_scale:
+            return
+        self._text_scale = scale
+        self._apply_text_scale()
+        if save:
+            _settings().setValue("ui/text_scale", scale)
+
+    def _apply_text_scale(self):
+        """Re-derive every font size from the one scale factor.
+
+        Widgets with no font in their stylesheet (buttons, menus, value labels,
+        dialogs) follow the application font; the rest are restyled here.
+        """
+        s = self._text_scale
+        px, pt = self._px, (lambda n: f"{n * s:.1f}pt")
+
+        f = QFont(self._base_font)
+        if self._base_font.pointSizeF() > 0:
+            f.setPointSizeF(self._base_font.pointSizeF() * s)
+        else:
+            f.setPixelSize(px(self._base_font.pixelSize()))
+        # App font covers dialogs, menus and tooltips; the window font is what
+        # reliably reaches widgets that already exist (app font changes after
+        # show() don't propagate to all of them).
+        QApplication.instance().setFont(f)
+        self.setFont(f)
+        self._title_margin = max(10, round(QFontMetrics(f).height() * 0.7))
+        if not self._fullscreen_action.isChecked():
+            self.center_group.setStyleSheet(_center_group_style(self._title_margin))
+
+        for lbl, color in ((self.count_label, "#888"), (self.path_label, "#AAA")):
+            lbl.setStyleSheet(
+                f"color: {color}; font-size: {px(11)}px; font-family: 'Courier New'; padding: 1px 4px;"
+            )
+        for lbl in self._file_labels:
+            lbl.setStyleSheet(f"color: #888; font-size: {px(11)}px;")
+        self._search_lbl.setStyleSheet(f"color: #888; font-size: {px(14)}px;")
+        self.search_input.setStyleSheet(
+            "QLineEdit { background: #1a1a1a; color: #ddd; border: 1px solid #444;"
+            f" border-radius: 3px; padding: 2px 6px; font-size: {pt(9)}; }}"
+            "QLineEdit:focus { border-color: #666; }"
+        )
+        mono_style = f"font-family: 'Courier New', 'Consolas', monospace; font-size: {pt(9)};"
+        self.primary_display.setStyleSheet(mono_style)
+        self.tier3_display.setStyleSheet(mono_style)
+        self.tier3_display.setMaximumHeight(px(160))
+        self.tier3_btn.setStyleSheet(f"padding: 2px 6px; font-size: {px(12)}px;")
+        self._set_tier3_label(self.tier3_display.isVisible())
+
+        for ctl in self._bulb_controls:
+            ctl.set_text_px(px(10))
+            ctl.bulb.set_diameter(px(14))
+
+        self.fold_btn.setFixedSize(px(14), px(64))
+        self.fold_btn.setStyleSheet(
+            "#foldbtn { border: 1px solid #3a3a3a; border-radius: 3px; background: #232323;"
+            f" color: #888; padding: 0; font-size: {px(12)}px; }}"
+            "#foldbtn:hover { border-color: #777; background: #353535; color: #ddd; }"
+        )
+
+        self.image_view.set_text_scale(s)
+        self._text_size_menu.setTitle(f"Text Size ({round(s * 100)}%)")
 
     def _update_path_label(self):
         if self.folder_model:
@@ -806,12 +1011,9 @@ class MBQViewerApp(QMainWindow):
                 self.primary_display.setPlainText("(no ComfyUI params in this image)")
             self.tier3_display.setHtml(_build_display_text(t3))
             self._tier3_count = len(t3)
-            if tier3_was_open and self._tier3_count > 0:
-                self.tier3_display.setVisible(True)
-                arrow = "▼"
-            else:
-                arrow = "▶"
-            self.tier3_btn.setText(f'<span style="font-size:18px;">{arrow}</span> plumbing ({self._tier3_count} nodes)')
+            tier3_open = tier3_was_open and self._tier3_count > 0
+            self.tier3_display.setVisible(tier3_open)
+            self._set_tier3_label(tier3_open)
             self.tier3_btn.setVisible(self._tier3_count > 0)
 
             self.bulb_uncomfy.set_state("warn" if is_preview else "off")
@@ -839,9 +1041,14 @@ class MBQViewerApp(QMainWindow):
     def toggle_tier3(self):
         visible = not self.tier3_display.isVisible()
         self.tier3_display.setVisible(visible)
+        self._set_tier3_label(visible)
+
+    def _set_tier3_label(self, open_: bool):
         n = getattr(self, "_tier3_count", 0)
-        arrow = "▼" if visible else "▶"
-        self.tier3_btn.setText(f'<span style="font-size:18px;">{arrow}</span> plumbing ({n} nodes)')
+        arrow = "▼" if open_ else "▶"
+        self.tier3_btn.setText(
+            f'<span style="font-size:{self._px(18)}px;">{arrow}</span> plumbing ({n} nodes)'
+        )
 
     def _selected_file_infos(self):
         if not self.folder_model:
@@ -1304,6 +1511,9 @@ class MBQViewerApp(QMainWindow):
             "  F          toggle fit lock (auto-fit each image)\n"
             "  R          reset zoom (100%), clear locks\n"
             "  S          toggle scroll freeze\n"
+            "  M          fold / show the workflow panel\n"
+            "  Ctrl+= / Ctrl+-   larger / smaller text\n"
+            "  Ctrl+0    reset text size (also Ctrl+wheel)\n"
             "  F11       enter / exit full screen\n"
             "  Esc       exit full screen\n"
             "  Ctrl+Q    quit\n\n"
@@ -1314,6 +1524,27 @@ class MBQViewerApp(QMainWindow):
         QDesktopServices.openUrl(QUrl(
             "https://github.com/Beakfx/mbq/blob/main/README.md#keyboard-shortcuts"
         ))
+
+    # ---- Window size / position ----
+
+    def _restore_window_geometry(self, prefs):
+        """Last session's size, position and maximised state; on first launch,
+        75% x 85% of the screen under the mouse, centred, never below 1400x900."""
+        geo = prefs.value("ui/window_geometry")
+        if geo and self.restoreGeometry(geo):
+            # Fullscreen isn't restored: the F11 action would be out of step
+            self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
+            return
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        w = min(avail.width(),  max(1400, round(avail.width() * 0.75)))
+        h = min(avail.height(), max(900,  round(avail.height() * 0.85)))
+        self.resize(w, h)
+        self.move(avail.x() + (avail.width() - w) // 2, avail.y() + (avail.height() - h) // 2)
+
+    def closeEvent(self, event):
+        _settings().setValue("ui/window_geometry", self.saveGeometry())
+        super().closeEvent(event)
 
     # ---- Event filter ----
 
@@ -1341,10 +1572,7 @@ def _qt_message_filter(msg_type, context, message):
     sys.stderr.write(message + "\n")
 
 
-if __name__ == "__main__":
-    qInstallMessageHandler(_qt_message_filter)
-    app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+def _dark_palette() -> QPalette:
     _p = QPalette()
     _p.setColor(QPalette.ColorRole.Window,          QColor(30, 30, 30))
     _p.setColor(QPalette.ColorRole.WindowText,      QColor(220, 220, 220))
@@ -1357,7 +1585,14 @@ if __name__ == "__main__":
     _p.setColor(QPalette.ColorRole.ButtonText,      QColor(220, 220, 220))
     _p.setColor(QPalette.ColorRole.Highlight,       QColor(42, 130, 218))
     _p.setColor(QPalette.ColorRole.HighlightedText, QColor(0, 0, 0))
-    app.setPalette(_p)
+    return _p
+
+
+if __name__ == "__main__":
+    qInstallMessageHandler(_qt_message_filter)
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setPalette(_dark_palette())
     # Frozen: assets/ is bundled beside the exe. Source: assets/ is at repo root, one up from viewer/
     _base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     _icon_path = os.path.join(_base, "assets", "mbq_icon.ico")

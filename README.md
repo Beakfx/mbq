@@ -137,7 +137,7 @@ Once running: drag images in from your file manager or ComfyUI, and drag thumbna
 
 - OpenGL-accelerated — smooth pan (left-drag), scroll-wheel zoom anchored at cursor
 - Middle-click to reset zoom to 100%
-- **Zoom Lock (`Z`)** — preserves the exact pan and zoom position when flipping between images, so you can inspect the same crop across an entire sweep
+- **Zoom Lock (`Z`)** — preserves the exact pan and zoom position when flipping between images, so you can inspect the same crop across an entire sweep. Images of different resolutions are matched by on-screen size, so a 1k image and its 2× upscale line up on the same crop (the Zoom readout shows each one's real zoom)
 - **Fit Lock (`F`)** — auto-fits every image to the window; persists through window resizes and fullscreen toggle
 - **Reset (`R`)** — 100% zoom, clears both locks
 - **Full Screen (`F11`)** — canvas-only view, all chrome hidden; `Esc` or `F11` to exit
@@ -189,11 +189,22 @@ Press `Ctrl+Z` (or **Edit → Restore Deleted**) to restore the last deleted ima
 | `F` | Toggle fit lock |
 | `R` | Reset zoom to 100%, clear locks |
 | `S` | Toggle scroll freeze |
+| `M` | Fold / show the workflow panel |
+| `Ctrl+=` / `Ctrl+-` | Larger / smaller text (also `Ctrl`+mouse wheel) |
+| `Ctrl+0` | Reset text size |
 | `F11` | Enter / exit full screen |
 | `Esc` | Exit full screen |
 | `Ctrl+Q` | Quit |
 
 The **Search** box above the workflow panel highlights all matching text across the workflow panel. The search term persists when flipping between images — useful for comparing the same parameter across a sweep. Scroll Freeze is respected: if active, the panel won't jump to the first match.
+
+### Text size and panel fold
+
+**View → Text Size** (or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl`+mouse wheel anywhere in the window) scales all the viewer's text from 80% to 200%: menus, buttons, the workflow panel and the canvas overlays. Plain mouse wheel over the image still zooms the image.
+
+The small arrow between the image and the workflow panel (or `M`, or **View → Fold Workflow Panel**) folds the panel away so the image gets the full width; click it again to bring the panel back.
+
+Both settings are remembered between sessions in a plain ini file: `~/.config/MBQViewer.ini` on Linux and macOS, `%APPDATA%\MBQViewer.ini` on Windows. Nothing goes in the registry; delete the file to reset.
 
 ---
 
@@ -206,6 +217,8 @@ The **Search** box above the workflow panel highlights all matching text across 
 | Fit | Teal | Fit Lock active |
 | Scroll | Green | Scroll Freeze active |
 | UnComfy | Amber | Workflow data may not be trustworthy — see below |
+
+**Zoom**, **Fit** and **Scroll** are buttons as well as indicators: click one to toggle it, the same as its key. **Wedge** and **UnComfy** are status only.
 
 **UnComfy** lights when MBQ Viewer has reason to doubt the workflow panel reflects what
 actually generated the image. Possible causes: the file is not a ComfyUI PNG at all,
