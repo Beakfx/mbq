@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QPixmap, QPainter, QDrag, QColor, QIcon, QShortcut, QPalette, QKeySequence, QFont, QFontMetrics, QCursor, QGuiApplication
 from PySide6.QtCore import Qt, QTimer, QEvent, QUrl, QMimeData, QObject, QSettings, Signal, qInstallMessageHandler
-from mbq_functions import ImageCanvas, ImageFolder, WorkflowCache
+from mbq_functions import ImageCanvas, ImageFolder, WorkflowCache, WIPE_BLUE
 from mbq_parser import get_png_metadata
 
 
@@ -272,6 +272,7 @@ class MBQViewerApp(QMainWindow):
         self._filmstrip_anchor: int | None = None
 
         self._wedge_corner = "bottom_left"
+        self._before_path: str | None = None   # pinned compare image (any folder)
 
         # ---- Central Widget ----
         central = QWidget()
@@ -380,6 +381,8 @@ class MBQViewerApp(QMainWindow):
         self.bulb_zoom    = StatusBulb("Zoom Lock", hint="  (click or press Z)")
         self.bulb_fit     = StatusBulb("Fit Lock", on_color="#44ccaa", hint="  (click or press F)")
         self.bulb_scroll  = StatusBulb("Scroll Freeze", hint="  (click or press S)")
+        self.bulb_wipe    = StatusBulb("Compare wipe", on_color=WIPE_BLUE,
+                                       hint="  (click or press W; B pins the Before)")
         self.bulb_uncomfy = StatusBulb("UnComfy")
 
         self._bulb_controls = [
@@ -387,6 +390,7 @@ class MBQViewerApp(QMainWindow):
             BulbControl(self.bulb_zoom,    "Zoom (Z)",   clickable=True),
             BulbControl(self.bulb_fit,     "Fit (F)",    clickable=True),
             BulbControl(self.bulb_scroll,  "Scroll (S)", clickable=True),
+            BulbControl(self.bulb_wipe,    "Wipe (W)",   clickable=True),
             BulbControl(self.bulb_uncomfy, "UnComfy",    clickable=False),
         ]
         bulb_row = QHBoxLayout()
@@ -394,7 +398,7 @@ class MBQViewerApp(QMainWindow):
         for ctl in self._bulb_controls:
             bulb_row.addWidget(ctl)
         btn_layout.addLayout(bulb_row)
-        _, self._zoom_ctl, self._fit_ctl, self._scroll_ctl, _ = self._bulb_controls
+        _, self._zoom_ctl, self._fit_ctl, self._scroll_ctl, self._wipe_ctl, _ = self._bulb_controls
 
         center_layout.addWidget(self.button_frame, 3, 0)
 
@@ -537,6 +541,16 @@ class MBQViewerApp(QMainWindow):
         )
         view_menu.addAction(self._freeze_scroll_action)
         view_menu.addSeparator()
+        self._pin_before_action = QAction("Pin as Before\tB", self)
+        self._pin_before_action.triggered.connect(self._toggle_pin_before)
+        view_menu.addAction(self._pin_before_action)
+        self._wipe_action = QAction("Compare Wipe\tW", self, checkable=True)
+        self._wipe_action.toggled.connect(self._on_wipe_toggled)
+        view_menu.addAction(self._wipe_action)
+        self._clear_before_action = QAction("Clear Before", self)
+        self._clear_before_action.triggered.connect(lambda: self._set_before(None))
+        view_menu.addAction(self._clear_before_action)
+        view_menu.addSeparator()
         self._fullscreen_action = QAction("Full Screen", self, checkable=True, shortcut="F11")
         self._fullscreen_action.toggled.connect(self._on_fullscreen_toggled)
         view_menu.addAction(self._fullscreen_action)
@@ -595,6 +609,8 @@ class MBQViewerApp(QMainWindow):
         QShortcut(QKeySequence("R"), self).activated.connect(self._reset_zoom)
         QShortcut(QKeySequence("S"), self).activated.connect(self._freeze_scroll_action.toggle)
         QShortcut(QKeySequence("M"), self).activated.connect(self._fold_action.toggle)
+        QShortcut(QKeySequence("B"), self).activated.connect(self._toggle_pin_before)
+        QShortcut(QKeySequence("W"), self).activated.connect(self._wipe_action.toggle)
 
         # Text size: Ctrl+= and Ctrl++ (keypad / shifted =) both enlarge
         for seq in ("Ctrl+=", "Ctrl++"):
@@ -608,6 +624,8 @@ class MBQViewerApp(QMainWindow):
         self._zoom_ctl.clicked.connect(self._lock_zoom_action.toggle)
         self._fit_ctl.clicked.connect(self._fit_lock_action.toggle)
         self._scroll_ctl.clicked.connect(self._freeze_scroll_action.toggle)
+        self._wipe_ctl.clicked.connect(self._wipe_action.toggle)
+        self._update_before_ui()
 
         self.filmstrip_scroll.setFocusPolicy(Qt.NoFocus)
 
@@ -1282,7 +1300,15 @@ class MBQViewerApp(QMainWindow):
             return "border: 2px solid #22aa33;"
         if idx in self._filmstrip_selection:
             return "border: 2px solid #2f6b3a;"
+        if self._is_before_idx(idx):
+            return f"border: 2px solid {WIPE_BLUE};"
         return "border: 1px solid #444;"
+
+    def _is_before_idx(self, idx) -> bool:
+        if not self._before_path or not self.folder_model:
+            return False
+        files = self.folder_model.files
+        return 0 <= idx < len(files) and files[idx]["path"] == self._before_path
 
     def _restyle_filmstrip(self):
         current_idx = self.folder_model.index if self.folder_model else -1
@@ -1438,6 +1464,54 @@ class MBQViewerApp(QMainWindow):
         self._wedge_corner = key
         self.image_view._wedge_corner = key
         self.image_view._reposition_overlay()
+        self.image_view._reposition_before_label()
+
+    # ---- Compare (pinned Before + wipe) ----
+
+    def _toggle_pin_before(self):
+        """B: pin the current image as Before; on the pinned image, unpin."""
+        cur = self.folder_model.current() if self.folder_model else None
+        if not cur:
+            return
+        path = cur["path"]
+        self._set_before(None if path == self._before_path else path)
+
+    def _set_before(self, path: str | None):
+        if path is None:
+            self._before_path = None
+            self.image_view.set_before(None)
+        else:
+            pix = self.image_cache.get(path) or QPixmap(path)
+            if pix.isNull():
+                return
+            self._before_path = path
+            self.image_view.set_before(pix, os.path.basename(path))
+            # Pinning is nearly always "compare against this": turn the wipe on
+            self.image_view.set_wipe(True)
+        self._update_before_ui()
+        self._restyle_filmstrip()
+
+    def _on_wipe_toggled(self, checked: bool):
+        if checked and not self.image_view.has_before():
+            # Nothing pinned yet: W pins the current image and starts the wipe
+            self._toggle_pin_before()
+            if not self.image_view.has_before():
+                self._update_before_ui()
+                return
+        self.image_view.set_wipe(checked)
+        self._update_before_ui()
+
+    def _update_before_ui(self):
+        on = self.image_view.wipe_on()
+        if self._wipe_action.isChecked() != on:
+            self._wipe_action.blockSignals(True)
+            self._wipe_action.setChecked(on)
+            self._wipe_action.blockSignals(False)
+        self.bulb_wipe.set_state("on" if on else "off")
+        name = os.path.basename(self._before_path) if self._before_path else ""
+        self._clear_before_action.setEnabled(bool(self._before_path))
+        self.bulb_wipe.setToolTip(
+            f"Compare wipe: Before = {name}" if name else "Compare wipe: nothing pinned (B pins)")
 
     def _update_zoom_readout(self):
         pct = self.image_view.transform().m11() * 100
@@ -1512,6 +1586,9 @@ class MBQViewerApp(QMainWindow):
             "  R          reset zoom (100%), clear locks\n"
             "  S          toggle scroll freeze\n"
             "  M          fold / show the workflow panel\n"
+            "  B          pin current image as Before (again to unpin)\n"
+            "  W          compare wipe on / off (drag the blue bar)\n"
+            "  Right mouse (hold)  show the whole Before\n"
             "  Ctrl+= / Ctrl+-   larger / smaller text\n"
             "  Ctrl+0    reset text size (also Ctrl+wheel)\n"
             "  F11       enter / exit full screen\n"

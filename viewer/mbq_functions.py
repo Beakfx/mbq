@@ -5,8 +5,8 @@
 from PySide6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QLabel,
 )
-from PySide6.QtGui import QPixmap, QDragEnterEvent, QDropEvent, QPainter, QImageReader, QFont
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QPixmap, QDragEnterEvent, QDropEvent, QPainter, QImageReader, QFont, QColor, QPen
+from PySide6.QtCore import Qt, Signal, QTimer, QRectF, QPointF
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 import os
 from pathlib import Path
@@ -117,8 +117,18 @@ class ImageFolder:
 
 """this defines the 'canvas' class, meaning the area where images are dropped and displayed"""
 
+# Compare wipe. WIPE_BLUE is the UI accent (bulb, filmstrip outline, label);
+# the bar itself is a darker 1 px line with a Flame-style handle on it.
+WIPE_BLUE      = "#3d8eff"
+WIPE_BAR       = "#2a2ac8"
+_WIPE_HANDLE_GREEN = "#3ad13a"
+_WIPE_HANDLE_RED   = "#e02424"
+_WIPE_GRAB_PX  = 9
+
+
 class ImageCanvas(QGraphicsView):
     fileDropped = Signal(str)
+    wipeMoved   = Signal(float)     # bar position, 0..1 across the image
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -153,6 +163,21 @@ class ImageCanvas(QGraphicsView):
         self._overlay_label: QLabel | None = None
         self._wedge_corner: str = "bottom_left"
         self._text_scale: float = 1.0   # set by the viewer's Text Size control
+
+        # Compare: a pinned "Before" drawn over the current image. Stored as a
+        # pixmap, not a folder index, so it survives folder changes.
+        self._before_pixmap: QPixmap | None = None
+        self._before_lod: QPixmap | None = None   # resample for low zoom, like the main image
+        self._wipe_on: bool = False
+        self._wipe_frac: float = 0.5      # bar position across the current image
+        self._handle_frac_y: float = 0.5  # handle height on the bar, 0..1 of the viewport
+        self._peek: bool = False          # right mouse held: show the whole Before
+        self._wipe_drag: bool = False
+        self._before_label: QLabel | None = None
+        self._before_name: str = ""
+        # Foreground (bar, Before) is drawn in viewport space; scroll-blit
+        # optimisation would smear it, so always repaint the whole viewport.
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
 
         self._hint_label = QLabel("Drop an image here  ·  Ctrl+O", self.viewport())
         self._hint_label.setAlignment(Qt.AlignCenter)
@@ -208,6 +233,8 @@ class ImageCanvas(QGraphicsView):
 
         scale = self.transform().m11()
 
+        self._update_before_lod(scale)
+
         if scale >= self._LOD_THRESHOLD:
             if self._lod_active:
                 self.image_item.setPixmap(self._original_pixmap)
@@ -251,7 +278,18 @@ class ImageCanvas(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self._near_wipe_bar(event.position().x()):
+            self._wipe_drag = True
+            # Handle jumps to where you grabbed the line, so it can be moved out of the way
+            self._set_handle_y(event.position().y())
+            self.viewport().update()
+            event.accept()
+        elif event.button() == Qt.RightButton and self._before_pixmap is not None:
+            self._peek = True
+            self._update_before_label()
+            self.viewport().update()
+            event.accept()
+        elif event.button() == Qt.LeftButton:
             self._pan_start = event.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
@@ -262,18 +300,41 @@ class ImageCanvas(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.LeftButton and self._pan_start is not None:
+        if self._wipe_drag:
+            r = self._image_vp_span()
+            if r is not None and r[1] > r[0]:
+                frac = (event.position().x() - r[0]) / (r[1] - r[0])
+                self._wipe_frac = min(1.0, max(0.0, frac))
+                self._set_handle_y(event.position().y())
+                self.viewport().update()
+                self.wipeMoved.emit(self._wipe_frac)
+            event.accept()
+        elif event.buttons() & Qt.LeftButton and self._pan_start is not None:
             delta = event.position().toPoint() - self._pan_start
             self._pan_start = event.position().toPoint()
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             event.accept()
         else:
+            if not event.buttons():
+                # unset, not Arrow: a viewport cursor would mask the pan hand set on the view
+                if self._near_wipe_bar(event.position().x()):
+                    self.viewport().setCursor(Qt.SplitHCursor)
+                else:
+                    self.viewport().unsetCursor()
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._pan_start = None
+        if event.button() == Qt.LeftButton and self._wipe_drag:
+            self._wipe_drag = False
+            event.accept()
+        elif event.button() == Qt.RightButton and self._peek:
+            self._peek = False
+            self._update_before_label()
+            self.viewport().update()
+            event.accept()
+        elif event.button() == Qt.LeftButton:
+            self._pan_start
             self.setCursor(Qt.ArrowCursor)
             event.accept()
         elif event.button() == Qt.MiddleButton:
@@ -421,6 +482,7 @@ class ImageCanvas(QGraphicsView):
             self._style_overlay_label()
             self._overlay_label.adjustSize()
             self._reposition_overlay()
+        self._update_before_label()
 
     def set_wedge_overlay(self, text: str | None, corner: str = "bottom_left"):
         self._wedge_corner = corner
@@ -433,12 +495,14 @@ class ImageCanvas(QGraphicsView):
             self._overlay_label = lbl
         if not text:
             self._overlay_label.hide()
+            self._reposition_before_label()
             return
         self._overlay_label.setText(text)
         self._overlay_label.adjustSize()
         self._overlay_label.show()
         self._reposition_overlay()
         self._overlay_label.raise_()
+        self._reposition_before_label()
 
     def _reposition_overlay(self):
         lbl = self._overlay_label
@@ -462,6 +526,7 @@ class ImageCanvas(QGraphicsView):
         if self.fit_locked:
             self.fit_zoom()
         self._reposition_overlay()
+        self._reposition_before_label()
         if self._hint_label and self._hint_label.isVisible():
             self._hint_label.setGeometry(
                 0, 0, self.viewport().width(), self.viewport().height()
@@ -470,6 +535,167 @@ class ImageCanvas(QGraphicsView):
 
 
 # formerly workflow_cache.py
+
+    # --- Compare (pinned Before + wipe) ---
+    #
+    # The Before is drawn in drawForeground over the current image, mapped onto
+    # the current image's rectangle by width (same rule as the zoom lock), so a
+    # 1k Before lines up with its 2k upscale. Left of the bar = Before, right =
+    # current. Holding right mouse shows the whole Before.
+
+    def set_before(self, pixmap: QPixmap | None, name: str = ""):
+        self._before_pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        self._before_name = name if self._before_pixmap is not None else ""
+        self._before_lod = None
+        if self._before_pixmap is None:
+            self._wipe_on = False
+            self._peek = False
+        else:
+            self._schedule_lod_check()
+        self._update_before_label()
+        self.viewport().update()
+
+    def has_before(self) -> bool:
+        return self._before_pixmap is not None
+
+    def set_wipe(self, on: bool):
+        self._wipe_on = bool(on) and self._before_pixmap is not None
+        if not self._wipe_on:
+            self._wipe_drag = False
+            self.viewport().unsetCursor()
+        self._update_before_label()
+        self.viewport().update()
+
+    def wipe_on(self) -> bool:
+        return self._wipe_on
+
+    def _before_scene_rect(self) -> QRectF | None:
+        """Where the Before sits in the scene: current image's left/top/width."""
+        if self._before_pixmap is None or self.image_item is None:
+            return None
+        cur = self.image_item.sceneBoundingRect()
+        bw, bh = self._before_pixmap.width(), self._before_pixmap.height()
+        if bw <= 0 or cur.width() <= 0:
+            return None
+        return QRectF(cur.left(), cur.top(), cur.width(), cur.width() * bh / bw)
+
+    def _image_vp_span(self):
+        """Current image's left and right edges in viewport x."""
+        if self.image_item is None:
+            return None
+        cur = self.image_item.sceneBoundingRect()
+        return self.mapFromScene(cur.topLeft()).x(), self.mapFromScene(cur.topRight()).x()
+
+    def _wipe_vp_x(self) -> float | None:
+        span = self._image_vp_span()
+        if span is None:
+            return None
+        return span[0] + (span[1] - span[0]) * self._wipe_frac
+
+    def _near_wipe_bar(self, x: float) -> bool:
+        if not (self._wipe_on and self._before_pixmap is not None) or self._peek:
+            return False
+        bx = self._wipe_vp_x()
+        return bx is not None and abs(x - bx) <= _WIPE_GRAB_PX
+
+    def _update_before_lod(self, scale: float):
+        """Low-zoom resample of the Before, same reason as the main image's LOD."""
+        dest = self._before_scene_rect()
+        if dest is None or scale >= self._LOD_THRESHOLD:
+            self._before_lod = None
+            return
+        dpr = self.devicePixelRatioF()
+        tw = max(1, round(dest.width() * scale * dpr))
+        th = max(1, round(dest.height() * scale * dpr))
+        if self._before_lod is not None and (self._before_lod.width(), self._before_lod.height()) == (tw, th):
+            return
+        self._before_lod = self._before_pixmap.scaled(
+            tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        self.viewport().update()
+
+    def drawForeground(self, painter: QPainter, rect):
+        super().drawForeground(painter, rect)
+        if self._before_pixmap is None or self.image_item is None:
+            return
+        if not (self._wipe_on or self._peek):
+            return
+        dest = self._before_scene_rect()
+        if dest is None:
+            return
+        cur = self.image_item.sceneBoundingRect()
+        src_pix = self._before_pixmap
+        if self._before_lod is not None:
+            src_pix = self._before_lod
+
+        painter.save()
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if not self._peek:
+            bar_x = cur.left() + cur.width() * self._wipe_frac
+            far = 1e7
+            painter.setClipRect(QRectF(-far, -far, bar_x + far, 2 * far))
+        # Black under the Before so a shorter Before doesn't show the current through
+        painter.fillRect(cur, Qt.black)
+        painter.drawPixmap(dest, src_pix, QRectF(src_pix.rect()))
+        painter.restore()
+
+        if self._peek:
+            return
+        # Bar + handle in viewport pixels
+        bx = self._wipe_vp_x()
+        if bx is None:
+            return
+        vp = self.viewport().rect()
+        painter.save()
+        painter.resetTransform()
+        x = int(bx) + 0.5          # pixel centre: crisp 1 px line
+        painter.setPen(QPen(QColor(WIPE_BAR), 1))
+        painter.drawLine(QPointF(x, vp.top()), QPointF(x, vp.bottom() + 1))
+        # Handle: small hollow green square with a red dot, slides along the bar
+        hy = int(vp.height() * self._handle_frac_y) + 0.5
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(_WIPE_HANDLE_GREEN), 1))
+        painter.drawRect(QRectF(x - 9, hy - 9, 18, 18))
+        painter.fillRect(QRectF(x - 2.5, hy - 2.5, 5, 5), QColor(_WIPE_HANDLE_RED))
+        painter.restore()
+
+    def _set_handle_y(self, y: float):
+        h = self.viewport().height()
+        if h > 0:
+            self._handle_frac_y = min(1.0, max(0.0, y / h))
+
+    def _update_before_label(self):
+        show = self._before_pixmap is not None and (self._wipe_on or self._peek)
+        if not show:
+            if self._before_label is not None:
+                self._before_label.hide()
+            return
+        if self._before_label is None:
+            lbl = QLabel(self.viewport())
+            lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._before_label = lbl
+        lbl = self._before_label
+        lbl.setStyleSheet(
+            f"color: white; background-color: rgba(0,0,0,160); border-left: 3px solid {WIPE_BLUE};"
+            f" padding: {self._spx(3)}px {self._spx(8)}px;"
+            f" font: bold {self._spx(12)}px 'Courier New';"
+        )
+        lbl.setText(("BEFORE (whole frame): " if self._peek else "BEFORE: ") + self._before_name)
+        lbl.adjustSize()
+        lbl.show()
+        lbl.raise_()
+        self._reposition_before_label()
+
+    def _reposition_before_label(self):
+        lbl = self._before_label
+        if lbl is None or not lbl.isVisible():
+            return
+        margin = 12
+        # Top left, unless the wedge overlay lives there
+        if self._wedge_corner == "top_left" and self._overlay_label is not None and self._overlay_label.isVisible():
+            lbl.move(self.viewport().width() - lbl.width() - margin, margin)
+        else:
+            lbl.move(margin, margin)
+
 
 class WorkflowCache:
     """Manages caching of PNG workflow data with LRU eviction"""

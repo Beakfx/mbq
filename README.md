@@ -142,6 +142,17 @@ Once running: drag images in from your file manager or ComfyUI, and drag thumbna
 - **Reset (`R`)** — 100% zoom, clears both locks
 - **Full Screen (`F11`)** — canvas-only view, all chrome hidden; `Esc` or `F11` to exit
 
+### Compare (Before / wipe)
+
+Pin one image as the **Before** and compare every other image against it:
+
+- **`B`** pins the current image as Before (its filmstrip thumbnail gets a blue outline). Press `B` on another image to pin that one instead, or on the pinned image to unpin it.
+- **`W`** turns the wipe on and off. Pinning turns it on for you; pressing `W` with nothing pinned pins the current image.
+- With the wipe on, a blue bar splits the frame: Before on the left, the current image on the right. **Drag the bar** with the left mouse anywhere along it: the green handle jumps to where you grab and follows the pointer, so you can park it out of the way; left-drag anywhere else still pans. The bar keeps its place across the image as you step through images, zoom and pan.
+- **Hold the right mouse button** to see the whole Before; let go to come back. Works with the wipe on or off.
+- The Before is fitted to the current image's width, so a 1k Before lines up with its 2× upscale.
+- The Before stays pinned when you change folders. **View → Clear Before** unpins it.
+
 ### Workflow panel
 
 Reads the prompt JSON embedded by ComfyUI's SaveImage node and displays it in a colour-coded panel:
@@ -190,6 +201,9 @@ Press `Ctrl+Z` (or **Edit → Restore Deleted**) to restore the last deleted ima
 | `R` | Reset zoom to 100%, clear locks |
 | `S` | Toggle scroll freeze |
 | `M` | Fold / show the workflow panel |
+| `B` | Pin current image as Before (again to unpin) |
+| `W` | Compare wipe on / off |
+| Right mouse (hold) | Show the whole Before |
 | `Ctrl+=` / `Ctrl+-` | Larger / smaller text (also `Ctrl`+mouse wheel) |
 | `Ctrl+0` | Reset text size |
 | `F11` | Enter / exit full screen |
@@ -216,9 +230,10 @@ Both settings are remembered between sessions in a plain ini file: `~/.config/MB
 | Zoom | Green | Zoom Lock active |
 | Fit | Teal | Fit Lock active |
 | Scroll | Green | Scroll Freeze active |
+| Wipe | Blue | Compare wipe active (hover for the pinned Before's name) |
 | UnComfy | Amber | Workflow data may not be trustworthy — see below |
 
-**Zoom**, **Fit** and **Scroll** are buttons as well as indicators: click one to toggle it, the same as its key. **Wedge** and **UnComfy** are status only.
+**Zoom**, **Fit**, **Scroll** and **Wipe** are buttons as well as indicators: click one to toggle it, the same as its key. **Wedge** and **UnComfy** are status only.
 
 **UnComfy** lights when MBQ Viewer has reason to doubt the workflow panel reflects what
 actually generated the image. Possible causes: the file is not a ComfyUI PNG at all,
