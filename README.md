@@ -148,7 +148,7 @@ Reads the prompt JSON embedded by ComfyUI's SaveImage node and displays it in a 
 
 - **Tier 1** — models, prompts, sampler params (the things you usually care about)
 - **Tier 2** — other scalar values
-- **Tier 3** — plumbing nodes (expandable, hidden by default)
+- **Tier 3** — plumbing nodes (expandable, hidden by default). This includes any node whose output isn't plugged into anything: ComfyUI saves the whole graph, so an unplugged prompt or a spare sampler lands here instead of posing as part of the recipe. Display-only nodes (Preview, Image Comparer) land here too; writers (SaveImage, video and EXR writers, anything with a `filename_prefix`) stay in the main panel so the output name is in view.
 
 Colour coding: cyan node headers · yellow keys · near-white values
 

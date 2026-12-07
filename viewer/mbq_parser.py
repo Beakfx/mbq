@@ -8,7 +8,7 @@ from typing import Optional
 _CACHE: dict[str, dict] = {}
 _CACHE_MAX = 20
 
-_SUPPRESS = {"SaveImage", "Note", "PrimitiveNode"}
+_SUPPRESS = {"Note", "PrimitiveNode"}
 
 _MBQ_WEDGE_TYPES = {"MBQWedge", "MBQWedgeSampler", "MBQWedgeScheduler", "MBQWedgeStrings"}
 
@@ -182,6 +182,17 @@ def tier_prompt_nodes(prompt_json: dict) -> tuple[list, list, list]:
             # Connected wedge nodes belong in tier 1; disconnected ones are noise.
             if nid in wired_ids:
                 t1.append(entry)
+            continue
+        if nid not in wired_ids and "filename_prefix" not in (node.get("inputs") or {}):
+            # Nobody uses this node's output: ComfyUI saves the whole graph, so
+            # this is a leftover (an unplugged prompt, a spare sampler) or a
+            # display-only node (Preview, Image Comparer): plumbing, not the
+            # recipe. Writers (SaveImage, VHS_VideoCombine, EXR writers...) are
+            # unused too by nature, but their output name matters, and nearly
+            # all of them take a filename_prefix, so those tier normally.
+            # One-step check only, no graph walk: a dead chain two or more
+            # nodes long still shows its upstream nodes.
+            t3.append(entry)
             continue
         tier = _node_tier(ctype, params)
         [t1, t2, t3][tier - 1].append(entry)
